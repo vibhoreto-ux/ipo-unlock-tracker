@@ -1,6 +1,6 @@
 const axios = require('axios');
 const cheerio = require('cheerio');
-const { getNextBusinessDay, calculatePreIPOLockin } = require('./holidays');
+const { getNextBusinessDay, calculatePreIPOLockin, toISTDateString } = require('./holidays');
 
 const BASE_API = 'https://webnodejs.chittorgarh.com/cloud/report/data-read';
 
@@ -156,52 +156,127 @@ async function fetchAnchorData(year) {
         const records = resp.data.reportTableData || [];
         console.log(`[Anchor] Got ${records.length} records for ${year}`);
 
-        const processed = records.map(rec => {
-            // Extract company name from HTML link
+        const normKey = name => name.toLowerCase().replace(/ ltd\.?| limited| india| private| pvt\.?| inc\.?/g, '').replace(/[^a-z0-9]/g, '').trim();
+        const byCompany = new Map();
+
+        for (const rec of records) {
             const rawName = rec['Company'] || '';
             const $ = cheerio.load(rawName);
             const anchor = $('a');
             let companyName = anchor.text().trim() || rawName.replace(/<[^>]+>/g, '').trim();
             companyName = companyName.replace(/\s+IPO\s*$/i, '').trim();
+            if (!companyName) continue;
 
             const chittorgarhUrl = anchor.attr('href') || null;
-
-            const rawIssueType = rec['Issue Type'] || '';
+            const rawIssueType = rec['Issue Category'] || rec['Issue Type'] || '';
             const issueType = rawIssueType === 'Mainline' ? 'Mainboard' : rawIssueType;
 
-            // Use internal ISO dates for accuracy
-            const allotDateStr = rec['~Timetable_BOA_dt'] || '';
-            const date30Str = rec['~AnchorDate1'] || '';
-            const date90Str = rec['~AnchorDate2'] || '';
+            const startDate = parseDate(rec['Lock-in Start Date'] || rec['~Timetable_BOA_dt'] || rec['~IPO_Listing_Date']);
+            const listingDate = parseDate(rec['~IPO_Listing_Date']);
+            const d1 = parseDate(rec['~AnchorDate1'] || rec['Lock-in Expiry Date']);
+            const d2 = parseDate(rec['~AnchorDate2']);
 
-            const allotDate = parseDate(allotDateStr);
-            const date30 = parseDate(date30Str);
-            const date90 = parseDate(date90Str);
+            const key = normKey(companyName);
+            if (!byCompany.has(key)) {
+                byCompany.set(key, {
+                    companyName,
+                    issueType,
+                    chittorgarhUrl,
+                    startDate,
+                    listingDate,
+                    dates: [],
+                    legacyDate30: null,
+                    legacyDate90: null
+                });
+            }
+            const entry = byCompany.get(key);
+            if (!entry.issueType && issueType) entry.issueType = issueType;
+            if (!entry.chittorgarhUrl && chittorgarhUrl) entry.chittorgarhUrl = chittorgarhUrl;
+            if (!entry.startDate && startDate) entry.startDate = startDate;
+            if (!entry.listingDate && listingDate) entry.listingDate = listingDate;
 
-            const final30 = date30 ? getNextBusinessDay(date30) : null;
-            const final90 = date90 ? getNextBusinessDay(date90) : null;
+            if (d1 && d2) {
+                entry.legacyDate30 = d1;
+                entry.legacyDate90 = d2;
+            } else if (d1) {
+                entry.dates.push(d1);
+            }
+        }
 
+        const makeDateObj = (origDate) => {
+            if (!origDate) return null;
+            const adj = getNextBusinessDay(origDate);
             return {
-                companyName,
-                issueType,
-                chittorgarhUrl,
-                allotmentDate: allotDate ? {
-                    original: allotDate.toISOString(),
-                    adjusted: getNextBusinessDay(allotDate).toISOString(),
-                    isAdjusted: allotDate.getTime() !== getNextBusinessDay(allotDate).getTime()
-                } : null,
-                anchor30: final30 ? {
-                    original: date30.toISOString(),
-                    adjusted: final30.toISOString(),
-                    isAdjusted: date30.getTime() !== final30.getTime()
-                } : null,
-                anchor90: final90 ? {
-                    original: date90.toISOString(),
-                    adjusted: final90.toISOString(),
-                    isAdjusted: date90.getTime() !== final90.getTime()
-                } : null
+                original: origDate.toISOString(),
+                adjusted: adj.toISOString(),
+                isAdjusted: toISTDateString(origDate) !== toISTDateString(adj)
             };
-        });
+        };
+
+        const processed = [];
+        for (const entry of byCompany.values()) {
+            let date30 = entry.legacyDate30;
+            let date90 = entry.legacyDate90;
+
+            if (!date30 && !date90 && entry.dates.length > 0) {
+                // Sort unique dates ascending
+                const uniq = Array.from(new Map(entry.dates.map(d => [d.toISOString().slice(0, 10), d])).values())
+                    .sort((a, b) => a - b);
+
+                if (uniq.length >= 2) {
+                    const first = uniq[0];
+                    const last = uniq[uniq.length - 1];
+                    const spanDays = Math.round((last - first) / 86400000);
+                    if (spanDays >= 35) {
+                        date30 = first;
+                        date90 = last;
+                    } else if (entry.startDate) {
+                        const diff = Math.round((last - entry.startDate) / 86400000);
+                        if (diff >= 55) date90 = last;
+                        else date30 = first;
+                    }
+                } else if (uniq.length === 1) {
+                    const only = uniq[0];
+                    if (entry.startDate) {
+                        const diff = Math.round((only - entry.startDate) / 86400000);
+                        if (diff >= 55) {
+                            date90 = only;
+                        } else {
+                            date30 = only;
+                        }
+                    } else {
+                        date30 = only;
+                    }
+                }
+            }
+
+            // Fill missing counterpart from startDate/other anchor date if only 1 row was returned by Chittorgarh
+            if (!date30 && date90) {
+                if (entry.startDate) {
+                    const d = new Date(entry.startDate);
+                    d.setUTCDate(d.getUTCDate() + 29);
+                    date30 = d;
+                } else {
+                    const d = new Date(date90);
+                    d.setUTCDate(d.getUTCDate() - 60);
+                    date30 = d;
+                }
+            } else if (date30 && !date90) {
+                const d = new Date(date30);
+                d.setUTCDate(d.getUTCDate() + 60);
+                date90 = d;
+            }
+
+            const allotRef = entry.listingDate || entry.startDate;
+            processed.push({
+                companyName: entry.companyName,
+                issueType: entry.issueType,
+                chittorgarhUrl: entry.chittorgarhUrl,
+                allotmentDate: makeDateObj(allotRef),
+                anchor30: makeDateObj(date30),
+                anchor90: makeDateObj(date90)
+            });
+        }
 
         return processed;
 
