@@ -2093,9 +2093,12 @@ function renderPreIpoTable(investors, ipoPrice, isModal, companyWaca) {
 
         const toISTDateStr = (val) => {
             if (!val) return null;
+            if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val.trim())) return val.trim();
             const d = new Date(val);
-            if (isNaN(d.getTime())) return null;
-            return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(d);
+            const ms = d.getTime();
+            if (isNaN(ms)) return null;
+            const ist = new Date(ms + 330 * 60 * 1000);
+            return `${ist.getUTCFullYear()}-${String(ist.getUTCMonth() + 1).padStart(2, '0')}-${String(ist.getUTCDate()).padStart(2, '0')}`;
         };
 
         const now = new Date();

@@ -52,16 +52,27 @@ const holidays2026 = [
 
 const allHolidays = new Set([...holidays2025, ...holidays2026]);
 
+const IST_OFFSET_MS = 330 * 60 * 1000; // Asia/Kolkata is fixed UTC+05:30
+
 /**
  * Convert any date input (ISO string, Date object, or date string) to IST YYYY-MM-DD
+ * Uses pure UTC+05:30 arithmetic to avoid allocating Intl.DateTimeFormat ICU objects.
  * @param {Date|string} dateInput 
  * @returns {string|null}
  */
 function toISTDateString(dateInput) {
     if (!dateInput) return null;
-    const date = new Date(dateInput);
-    if (isNaN(date.getTime())) return null;
-    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(date);
+    if (typeof dateInput === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateInput.trim())) {
+        return dateInput.trim();
+    }
+    const date = dateInput instanceof Date ? dateInput : new Date(dateInput);
+    const ms = date.getTime();
+    if (isNaN(ms)) return null;
+    const ist = new Date(ms + IST_OFFSET_MS);
+    const y = ist.getUTCFullYear();
+    const m = String(ist.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(ist.getUTCDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
 }
 
 /**
