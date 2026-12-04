@@ -66,50 +66,72 @@ async function fetchIPOList(year) {
             const issueType = exchange.includes('SME') ? 'SME' : 'Mainboard';
 
             // Use the internal ISO date fields for accuracy
-            const closeDateStr = rec['~IssueCloseDate'] || '';
-            const listingDateStr = rec['~ListingDate'] || '';
+            const openDateStr = rec['~Issue_Open_Date'] || rec['Opening Date'] || '';
+            const closeDateStr = rec['~IssueCloseDate'] || rec['Closing Date'] || '';
+            const listingDateStr = rec['~ListingDate'] || rec['Listing Date'] || '';
+
+            const openDateObj = parseDate(openDateStr);
+            const closeDateObj = parseDate(closeDateStr);
+            const listingDateObj = parseDate(listingDateStr);
 
             // Use listing date (allotment ≈ listing) if available, else close date + business day
             let allotmentDate = null;
-            if (listingDateStr) {
-                const listDate = parseDate(listingDateStr);
-                if (listDate) {
-                    const adjusted = getNextBusinessDay(listDate);
-                    allotmentDate = {
-                        original: listDate.toISOString(),
-                        adjusted: adjusted.toISOString(),
-                        isAdjusted: listDate.getTime() !== adjusted.getTime()
-                    };
-                }
-            } else if (closeDateStr) {
-                const closeDate = parseDate(closeDateStr);
-                if (closeDate) {
-                    const adjusted = getNextBusinessDay(closeDate);
-                    allotmentDate = {
-                        original: closeDate.toISOString(),
-                        adjusted: adjusted.toISOString(),
-                        isAdjusted: closeDate.getTime() !== adjusted.getTime()
-                    };
-                }
+            if (listingDateObj) {
+                const adjusted = getNextBusinessDay(listingDateObj);
+                allotmentDate = {
+                    original: listingDateObj.toISOString(),
+                    adjusted: adjusted.toISOString(),
+                    isAdjusted: listingDateObj.getTime() !== adjusted.getTime()
+                };
+            } else if (closeDateObj) {
+                const adjusted = getNextBusinessDay(closeDateObj);
+                allotmentDate = {
+                    original: closeDateObj.toISOString(),
+                    adjusted: adjusted.toISOString(),
+                    isAdjusted: closeDateObj.getTime() !== adjusted.getTime()
+                };
             }
 
             // Parse Issue Price, picking the upper band if it's a range (e.g. "71.00 to 72.00")
             const issuePriceStr = rec['Issue Price (Rs.)'] || '';
             let issuePrice = null;
+            let priceBand = undefined;
             if (issuePriceStr) {
                 const matches = issuePriceStr.match(/(\d+\.?\d*)/g);
                 if (matches && matches.length > 0) {
                     issuePrice = parseFloat(matches[matches.length - 1]);
+                    const fmtNum = (s) => {
+                        const n = parseFloat(s);
+                        return isNaN(n) ? s : String(n);
+                    };
+                    priceBand = matches.length >= 2
+                        ? `₹${fmtNum(matches[0])}–${fmtNum(matches[matches.length - 1])}`
+                        : `₹${fmtNum(matches[0])}`;
                 }
             }
+
+            const pricingMethod = (rec['Pricing Method'] || '').toLowerCase();
+            const pricingType = pricingMethod.includes('fixed')
+                ? 'Fixed Price'
+                : (pricingMethod ? 'Book Built' : undefined);
+
+            const rawAmt = rec['Total Issue Amount (Incl.Firm reservations) (Rs.cr.)'] || rec['Issue Amount (Rs.cr.)'] || '';
+            const parsedAmt = parseFloat(String(rawAmt).replace(/,/g, ''));
+            const issueSizeCr = !isNaN(parsedAmt) && parsedAmt > 0 ? parsedAmt : undefined;
 
             processed.push({
                 companyName,
                 issueType,
                 exchange,
                 allotmentDate,
+                openDate: openDateObj ? openDateObj.toISOString() : undefined,
+                closeDate: closeDateObj ? closeDateObj.toISOString() : undefined,
+                listingDate: listingDateObj ? listingDateObj.toISOString() : undefined,
                 chittorgarhUrl,
-                issuePrice
+                issuePrice,
+                priceBand,
+                pricingType,
+                issueSizeCr
             });
         }
 
@@ -248,60 +270,62 @@ async function mergeData(ipoList, anchorData, year, existingCompanies = [], forc
         }
     }
 
-    // Enrich upcoming IPOs with Anchor Investor names + Pre-IPO Investor names
+    // Enrich upcoming & recently listed IPOs with Anchor Investor names + Pre-IPO Investor cache
     try {
-        const { execSync } = require('child_process');
+        const recentCutoff = new Date(Date.now() - 20 * 24 * 60 * 60 * 1000);
+        const toEnrich = merged.filter(ipo => {
+            const ipoDate = ipo.listingDate
+                ? parseDate(ipo.listingDate)
+                : (ipo.allotmentDate ? parseDate(ipo.allotmentDate.original) : null);
+            return !ipoDate || ipoDate >= recentCutoff;
+        });
 
-        const now = new Date();
-        for (const ipo of merged) {
-            const ipoDate = ipo.allotmentDate ? parseDate(ipo.allotmentDate.original) : null;
-            const isUpcoming = !ipoDate || ipoDate > now;
+        const enrichOne = async (ipo) => {
+            const ipoNorm = normalize(ipo.companyName);
+            const existingCompany = existingCompanies.find(c => c.companyName === ipo.companyName)
+                || existingCompanies.find(c => normalize(c.companyName || '') === ipoNorm);
 
-            if (isUpcoming) {
-                // Pre-fetch fast path cache
-                const existingCompany = existingCompanies.find(c => c.companyName === ipo.companyName);
+            // --- 1. Anchor Investors: scrape from Chittorgarh subscription page HTML ---
+            const hasValidCache = existingCompany && existingCompany.anchorInvestors && existingCompany.anchorInvestors.length > 0 && (existingCompany.totalShares || 0) > 0;
+            const hasEmptyCache = existingCompany && existingCompany.anchorInvestors && existingCompany.anchorInvestors.length === 0 && (existingCompany.totalShares || 0) > 0;
 
-                // --- 1. Anchor Investors: scrape from Chittorgarh subscription page HTML ---
-                const hasValidCache = existingCompany && existingCompany.anchorInvestors && existingCompany.anchorInvestors.length > 0 && (existingCompany.totalShares || 0) > 0;
-                const hasEmptyCache = existingCompany && existingCompany.anchorInvestors && existingCompany.anchorInvestors.length === 0 && (existingCompany.totalShares || 0) > 0;
-                
-                // If it has a valid populated cache, use it always.
-                // If it has an empty cache, only use it if we are NOT force-refreshing.
-                if (hasValidCache || hasEmptyCache) {
-                    ipo.anchorInvestors = existingCompany.anchorInvestors;
-                    ipo.anchorShares = existingCompany.anchorShares || 0;
-                    ipo.totalShares = existingCompany.totalShares || 0;
-                } else if (ipo.chittorgarhUrl) {
-                    try {
-                        const anchorData = await fetchAnchorInvestorNames(ipo.chittorgarhUrl);
-                        ipo.anchorInvestors = anchorData.investors;
-                        ipo.anchorShares = anchorData.anchorShares;
-                        ipo.totalShares = anchorData.totalShares;
-                        console.log(`[Anchor] ${ipo.companyName}: ${ipo.anchorInvestors.length} investors, ${ipo.anchorShares} anchor shares, ${ipo.totalShares} total shares`);
-                    } catch (e) {
-                        console.warn(`[Anchor] Could not fetch for ${ipo.companyName}: ${e.message}`);
-                        ipo.anchorInvestors = [];
-                    }
-                } else {
-                    ipo.anchorInvestors = [];
+            if (hasValidCache || (hasEmptyCache && !forceRefresh)) {
+                ipo.anchorInvestors = existingCompany.anchorInvestors;
+                ipo.anchorShares = existingCompany.anchorShares || 0;
+                ipo.totalShares = existingCompany.totalShares || 0;
+            } else if (ipo.chittorgarhUrl) {
+                try {
+                    const anchorData = await fetchAnchorInvestorNames(ipo.chittorgarhUrl);
+                    ipo.anchorInvestors = anchorData.investors;
+                    ipo.anchorShares = anchorData.anchorShares;
+                    ipo.totalShares = anchorData.totalShares;
+                    console.log(`[Anchor] ${ipo.companyName}: ${ipo.anchorInvestors.length} investors, ${ipo.anchorShares} anchor shares, ${ipo.totalShares} total shares`);
+                } catch (e) {
+                    console.warn(`[Anchor] Could not fetch for ${ipo.companyName}: ${e.message}`);
+                    ipo.anchorInvestors = existingCompany?.anchorInvestors || [];
                 }
-
-                // --- 2. Pre-IPO Investors: Async Extraction Delegate ---
-                const hasValidNLPCache = existingCompany && existingCompany.preIpoInvestors && existingCompany.preIpoInvestors.length > 0;
-                
-                if (hasValidNLPCache) {
-                    ipo.preIpoInvestors = existingCompany.preIpoInvestors;
-                    ipo.rhpUrl = existingCompany.rhpUrl || '';
-                    ipo.capitalStructureUrl = existingCompany.capitalStructureUrl || '';
-                    ipo.preIpoWaca = existingCompany.preIpoWaca;
-                    ipo.peerComparison = existingCompany.peerComparison;
-                } else {
-                    // Let background auto-healer extract from capital structure / RHP
-                    ipo.preIpoInvestors = undefined;
-                    ipo.rhpUrl = existingCompany ? (existingCompany.rhpUrl || '') : '';
-                    ipo.capitalStructureUrl = existingCompany ? (existingCompany.capitalStructureUrl || '') : '';
-                }
+            } else {
+                ipo.anchorInvestors = existingCompany?.anchorInvestors || [];
             }
+
+            // --- 2. Pre-IPO Investors: Preserve cached NLP extractions ---
+            const hasValidNLPCache = existingCompany && existingCompany.preIpoInvestors && existingCompany.preIpoInvestors.length > 0;
+            if (hasValidNLPCache) {
+                ipo.preIpoInvestors = existingCompany.preIpoInvestors;
+                ipo.rhpUrl = existingCompany.rhpUrl || '';
+                ipo.capitalStructureUrl = existingCompany.capitalStructureUrl || '';
+                ipo.preIpoWaca = existingCompany.preIpoWaca;
+                ipo.peerComparison = existingCompany.peerComparison;
+            } else {
+                ipo.preIpoInvestors = undefined;
+                ipo.rhpUrl = existingCompany ? (existingCompany.rhpUrl || '') : '';
+                ipo.capitalStructureUrl = existingCompany ? (existingCompany.capitalStructureUrl || '') : '';
+            }
+        };
+
+        const CHUNK_SIZE = 5;
+        for (let i = 0; i < toEnrich.length; i += CHUNK_SIZE) {
+            await Promise.all(toEnrich.slice(i, i + CHUNK_SIZE).map(enrichOne));
         }
     } catch (e) {
         console.error("[NLP] Encountered error initializing enrichment", e);

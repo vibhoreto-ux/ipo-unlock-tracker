@@ -292,7 +292,8 @@ function getCircuitFilterIpos(companiesList = [], asOfDate = new Date()) {
         const isTodayDay10 = (daysCompleted === 10 && todayStr === tenthTradingDayStr);
         const isDay10Complete = daysCompleted >= 10;
 
-        const issueSizeCr = (c.totalShares && c.issuePrice) ? Math.round(((c.totalShares * c.issuePrice) / 10000000) * 10) / 10 : null;
+        const computedSizeCr = (c.totalShares && c.issuePrice) ? Math.round(((c.totalShares * c.issuePrice) / 10000000) * 10) / 10 : null;
+        const issueSizeCr = computedSizeCr !== null ? computedSizeCr : (c.issueSizeCr ? Math.round(Number(c.issueSizeCr) * 10) / 10 : null);
         const isAbove250Cr = (issueSizeCr !== null && issueSizeCr > 250) || (c.issueSizeCr && c.issueSizeCr > 250);
 
         // SEBI 10-Day 5% T2T Exemption (CIR/MRD/DP/20/2012):

@@ -18,7 +18,7 @@ app.use(cors());
 app.use(express.static('public'));
 app.use(express.json({ limit: '10mb' }));
 
-const { getNextBusinessDay, calculatePreIPOLockin, getCircuitFilterIpos, getTradingDayOffset, getTradingDaysPassed, getNextTradingDay } = require('./holidays');
+const { getNextBusinessDay, calculatePreIPOLockin, getCircuitFilterIpos, getTradingDayOffset, getTradingDaysPassed, getNextTradingDay, toISTDateString } = require('./holidays');
 const axios = require('axios');
 const cheerio = require('cheerio');
 const unzipper = require('unzipper');
@@ -343,16 +343,72 @@ function parseImportDate(dateStr) {
     return isNaN(d.getTime()) ? null : d;
 }
 
-// ---------- 10 Trading Days Post-Listing (20% Circuit Filter) System ----------
-app.get('/api/circuit-filter-ipos', (req, res) => {
-    try {
-        const unlockPath = path.join(__dirname, 'data', 'unlock-data.json');
-        let companies = [];
-        if (fs.existsSync(unlockPath)) {
-            const raw = JSON.parse(fs.readFileSync(unlockPath, 'utf8'));
-            companies = Array.isArray(raw) ? raw : (raw.data || raw.companies || []);
+// ---------- Shared Chittorgarh Live Sync Helper ----------
+let activeChittorgarhSync = null;
+async function syncChittorgarhLatest(forceRefresh = false) {
+    if (activeChittorgarhSync) return activeChittorgarhSync;
+    activeChittorgarhSync = (async () => {
+        try {
+            const db = readDB();
+            const currentYear = new Date().getFullYear();
+            const years = new Date().getMonth() === 0 ? [currentYear - 1, currentYear] : [currentYear];
+            const scrapedArrays = await Promise.all(
+                years.map(y => scrapeWithBrowser(y, db.companies, forceRefresh))
+            );
+            const seen = new Set();
+            const newData = scrapedArrays.flat().filter(item => {
+                if (!item || !item.companyName || seen.has(item.companyName)) return false;
+                seen.add(item.companyName);
+                return true;
+            });
+            if (newData.length > 0) {
+                const merged = mergeCompanies(db.companies, newData);
+                const now = new Date().toISOString();
+                writeDB({
+                    ...db,
+                    companies: merged,
+                    lastUpdated: now,
+                    lastScraped: {
+                        ...(db.lastScraped || {}),
+                        time: now,
+                        [`scraped${currentYear}`]: newData.length,
+                        totalNew: newData.length
+                    }
+                });
+                console.log(`[Chittorgarh Sync] Merged ${newData.length} companies (total DB: ${merged.length})`);
+            }
+        } finally {
+            activeChittorgarhSync = null;
         }
-        
+    })();
+    return activeChittorgarhSync;
+}
+
+app.post('/api/sync-chittorgarh', async (req, res) => {
+    try {
+        await syncChittorgarhLatest(req.query.force === 'true');
+        const db = readDB();
+        res.json({ success: true, totalCompanies: db.companies.length, lastRefreshed: db.lastUpdated });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+// ---------- 10 Trading Days Post-Listing (20% Circuit Filter) System ----------
+app.get('/api/circuit-filter-ipos', async (req, res) => {
+    try {
+        let db = readDB();
+        const lastScrapedMs = db.lastScraped && db.lastScraped.time ? new Date(db.lastScraped.time).getTime() : 0;
+        const isStale = !lastScrapedMs || (Date.now() - lastScrapedMs > 2 * 60 * 60 * 1000);
+
+        if (req.query.refresh === 'true' || isStale) {
+            await syncChittorgarhLatest(req.query.refresh === 'true').catch(e => {
+                console.warn('[circuit-filter-ipos] Chittorgarh sync warning:', e.message);
+            });
+            db = readDB();
+        }
+
+        const companies = db.companies || [];
         const results = getCircuitFilterIpos(companies, new Date());
         
         const totalActive = results.length;
@@ -372,7 +428,7 @@ app.get('/api/circuit-filter-ipos', (req, res) => {
                 upcomingCount
             },
             asOfDate: new Date().toISOString(),
-            lastRefreshed: new Date().toISOString()
+            lastRefreshed: db.lastUpdated || new Date().toISOString()
         });
     } catch (e) {
         console.error('[circuit-filter-ipos] Error:', e.message);
@@ -607,24 +663,17 @@ app.post('/api/batch-capital-structure', async (req, res) => {
  */
 async function probeUpcomingData() {
     const db = readDB();
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const todayStr = toISTDateString(new Date());
 
-    // Filter upcoming unlisted companies (listingDate or allotmentDate is in future or not yet set)
+    // Filter upcoming/open unlisted companies (closeDate, listingDate, or allotmentDate >= today in IST, or undated)
     const upcoming = db.companies.filter(c => {
         if (c.companyName && c.companyName.toLowerCase().includes('invit')) return false;
-        const lDateStr = c.listingDate || null;
-        const aDateStr = c.allotmentDate ? (c.allotmentDate.original || c.allotmentDate.adjusted) : null;
-        if (lDateStr) {
-            const lDate = new Date(lDateStr);
-            lDate.setHours(0, 0, 0, 0);
-            return lDate >= today;
-        }
-        if (aDateStr) {
-            const aDate = new Date(aDateStr);
-            aDate.setHours(0, 0, 0, 0);
-            return aDate >= today;
-        }
+        const lStr = toISTDateString(c.listingDate);
+        const cStr = toISTDateString(c.closeDate);
+        const aStr = toISTDateString(c.allotmentDate ? (c.allotmentDate.original || c.allotmentDate.adjusted) : null);
+        if (cStr && cStr >= todayStr) return true;
+        if (lStr) return lStr >= todayStr;
+        if (aStr) return aStr >= todayStr;
         return true;
     });
 
@@ -956,7 +1005,9 @@ async function probeUpcomingData() {
  */
 app.post('/api/probe-upcoming', async (req, res) => {
     try {
-        // Full sync: Discover newly published IPOs, scrape detail pages for CS & RHP PDFs, and extract pre-IPO data
+        // 1. Always sync latest open & upcoming IPOs from Chittorgarh API (works without Puppeteer/Chrome)
+        await syncChittorgarhLatest(true).catch(e => console.warn('[ProbeUpcoming] Chittorgarh sync warning:', e.message));
+        // 2. Best-effort sync from IPO Premium (Puppeteer; gracefully skips on headless environments without Chrome)
         await syncAllCapitalStructures({ forceHomepage: true, scrapeDetails: true, extractPreIpo: true }).catch(e => console.warn('[ProbeUpcoming] Sync warning:', e.message));
         const result = await probeUpcomingData();
         res.json({ success: true, ...result });
@@ -968,6 +1019,7 @@ app.post('/api/probe-upcoming', async (req, res) => {
 
 app.get('/api/probe-upcoming', async (req, res) => {
     try {
+        await syncChittorgarhLatest(true).catch(e => console.warn('[ProbeUpcoming] Chittorgarh sync warning:', e.message));
         await syncAllCapitalStructures({ forceHomepage: true, scrapeDetails: true, extractPreIpo: true }).catch(e => console.warn('[ProbeUpcoming] Sync warning:', e.message));
         const result = await probeUpcomingData();
         res.json({ success: true, ...result });

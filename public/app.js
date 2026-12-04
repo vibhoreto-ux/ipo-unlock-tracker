@@ -186,6 +186,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 lastUpdated.textContent = new Date(result.lastRefreshed).toLocaleString();
             }
             updateStats();
+            return result;
             // Do NOT call renderTable() — Tracker tab is not active
         } catch (err) {
             console.error('[loadCompanyData] Failed:', err);
@@ -1689,18 +1690,29 @@ function renderPreIpoTable(investors, ipoPrice, isModal, companyWaca) {
         });
     }
 
+    let upcomingAutoSynced = false;
     if (navUpcomingBtn) {
-        navUpcomingBtn.addEventListener('click', () => {
+        navUpcomingBtn.addEventListener('click', async () => {
             if (window.location.hash !== '#upcoming') history.replaceState(null, '', '#upcoming');
             switchView(navUpcomingBtn, viewUpcomingIPOs);
-            // If data not yet loaded, fetch silently (no Tracker UI changes) then render
-            if (allCompanies.length === 0) {
-                upcomingList.innerHTML = '<div class="no-data"><p>Loading IPO data...</p></div>';
-                loadCompanyData().then(() => renderUpcomingIPOs()).catch(() => {
-                    upcomingList.innerHTML = '<div class="no-data"><p style="color:var(--danger)">Failed to load data.</p></div>';
-                });
-            } else {
-                renderUpcomingIPOs();
+            try {
+                if (allCompanies.length === 0) {
+                    upcomingList.innerHTML = '<div class="no-data"><p>Loading IPO data...</p></div>';
+                    const res = await loadCompanyData();
+                    const lastScrapedStr = res?.dbStats?.lastScraped?.time;
+                    const isStale = !lastScrapedStr || (Date.now() - new Date(lastScrapedStr).getTime() > 2 * 60 * 60 * 1000);
+                    if (isStale && !upcomingAutoSynced) {
+                        upcomingAutoSynced = true;
+                        upcomingList.innerHTML = '<div class="no-data"><p>Syncing latest open &amp; upcoming IPOs...</p></div>';
+                        await fetch('/api/sync-chittorgarh', { method: 'POST' }).catch(() => {});
+                        await loadCompanyData();
+                    }
+                    renderUpcomingIPOs();
+                } else {
+                    renderUpcomingIPOs();
+                }
+            } catch (err) {
+                upcomingList.innerHTML = '<div class="no-data"><p style="color:var(--danger)">Failed to load data.</p></div>';
             }
         });
     }
@@ -1849,9 +1861,14 @@ function renderPreIpoTable(investors, ipoPrice, isModal, companyWaca) {
 
         if (circuitLoading) circuitLoading.classList.remove('hidden');
         if (circuitNoData) circuitNoData.classList.add('hidden');
+        const originalRefreshHtml = refreshCircuitBtn ? refreshCircuitBtn.innerHTML : '';
+        if (force && refreshCircuitBtn) {
+            refreshCircuitBtn.disabled = true;
+            refreshCircuitBtn.innerHTML = '<span class="icon spinner-icon">↻</span> Refreshing...';
+        }
 
         try {
-            const resp = await fetch('/api/circuit-filter-ipos');
+            const resp = await fetch(force ? '/api/circuit-filter-ipos?refresh=true' : '/api/circuit-filter-ipos');
             const data = await resp.json();
             if (circuitLoading) circuitLoading.classList.add('hidden');
 
@@ -1887,6 +1904,11 @@ function renderPreIpoTable(investors, ipoPrice, isModal, companyWaca) {
             if (circuitNoData) {
                 circuitNoData.classList.remove('hidden');
                 circuitNoData.innerHTML = '<p style="color:var(--danger)">Error loading circuit filter data. Please retry.</p>';
+            }
+        } finally {
+            if (force && refreshCircuitBtn) {
+                refreshCircuitBtn.disabled = false;
+                refreshCircuitBtn.innerHTML = originalRefreshHtml;
             }
         }
     }
@@ -2069,55 +2091,58 @@ function renderPreIpoTable(investors, ipoPrice, isModal, companyWaca) {
             return;
         }
 
-        const today = new Date();
-        today.setHours(0, 0, 0, 0);
+        const toISTDateStr = (val) => {
+            if (!val) return null;
+            const d = new Date(val);
+            if (isNaN(d.getTime())) return null;
+            return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(d);
+        };
 
-        // Get all IPOs that haven't listed yet (or listed today within 24h grace window)
-        const graceWindowMs = 24 * 60 * 60 * 1000;
+        const now = new Date();
+        const todayStr = toISTDateStr(now);
+        const yesterdayDate = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+        const yesterdayStr = toISTDateStr(yesterdayDate);
+
+        // Get all IPOs that are currently open, opening soon, or haven't listed yet (with 24h listing grace)
         const allUpcomingIPOs = allCompanies.filter(c => {
             if (c.companyName && c.companyName.toLowerCase().includes('invit')) return false;
-            const lDateStr = c.listingDate || null;
-            const aDateStr = c.allotmentDate ? (c.allotmentDate.original || c.allotmentDate.adjusted) : null;
-            if (lDateStr) {
-                const lDate = new Date(lDateStr);
-                return (lDate.getTime() + graceWindowMs) >= today.getTime();
-            }
-            if (aDateStr) {
-                const aDate = new Date(aDateStr);
-                return (aDate.getTime() + graceWindowMs) >= today.getTime();
-            }
+            const lStr = toISTDateStr(c.listingDate);
+            const cStr = toISTDateStr(c.closeDate);
+            const oStr = toISTDateStr(c.openDate);
+            const aStr = toISTDateStr(c.allotmentDate ? (c.allotmentDate.original || c.allotmentDate.adjusted) : null);
+
+            if (cStr && cStr >= todayStr) return true;
+            if (lStr) return lStr >= yesterdayStr;
+            if (aStr) return aStr >= yesterdayStr;
+            if (oStr) return oStr >= todayStr;
             return true;
         });
 
-        // Classify each IPO: "open" = subscription currently active, "upcoming" = not yet open
+        // Classify each IPO: "open" = subscription currently active, "upcoming" = not yet open (or closed awaiting listing)
         allUpcomingIPOs.forEach(ipo => {
             let isOpen = false;
-            if (ipo.openDate && ipo.closeDate) {
-                const openD = new Date(ipo.openDate);
-                openD.setHours(0, 0, 0, 0);
-                const closeD = new Date(ipo.closeDate);
-                closeD.setHours(23, 59, 59, 999);
-                isOpen = today >= openD && today <= closeD;
-            } else if (ipo.openDate) {
-                // Has open date but no close date — check if open date is today or past
-                const openD = new Date(ipo.openDate);
-                openD.setHours(0, 0, 0, 0);
-                isOpen = today >= openD;
+            const openStr = toISTDateStr(ipo.openDate);
+            const closeStr = toISTDateStr(ipo.closeDate);
+            const listStr = toISTDateStr(ipo.listingDate);
+
+            if (openStr && closeStr) {
+                isOpen = todayStr >= openStr && todayStr <= closeStr;
+            } else if (openStr) {
+                isOpen = todayStr >= openStr && (!listStr || todayStr < listStr);
             } else {
-                // Fallback heuristic: if allotment date is within ~7 days, IPO is likely open
-                // (IPOs typically open 5-6 days before allotment)
-                const allotStr = ipo.allotmentDate ? (ipo.allotmentDate.original || ipo.allotmentDate.adjusted) : null;
+                // Fallback heuristic only when openDate/closeDate are unavailable
+                const allotStr = toISTDateStr(ipo.allotmentDate ? (ipo.allotmentDate.original || ipo.allotmentDate.adjusted) : null);
                 if (allotStr) {
-                    const allotD = new Date(allotStr);
-                    allotD.setHours(0, 0, 0, 0);
-                    const daysToAllot = Math.ceil((allotD - today) / (1000 * 60 * 60 * 24));
-                    // If allotment is 0-7 days away, classify as open
+                    const daysToAllot = Math.round((new Date(`${allotStr}T00:00:00Z`) - new Date(`${todayStr}T00:00:00Z`)) / (1000 * 60 * 60 * 24));
                     if (daysToAllot >= 0 && daysToAllot <= 7) {
                         isOpen = true;
                     }
                 }
             }
             ipo._ipoStatus = isOpen ? 'open' : 'upcoming';
+            ipo._openStr = openStr;
+            ipo._closeStr = closeStr;
+            ipo._listStr = listStr;
         });
 
         // Count each category
@@ -2138,6 +2163,21 @@ function renderPreIpoTable(investors, ipoPrice, isModal, companyWaca) {
             if (ipo._ipoStatus === 'open' && !showOpen) return false;
             if (ipo._ipoStatus === 'upcoming' && !showUpcoming) return false;
             return true;
+        });
+
+        // Sort: OPEN IPOs first (closing soonest first), then UPCOMING (earliest open/listing first, undated last)
+        upcomingIPOs.sort((a, b) => {
+            if (a._ipoStatus !== b._ipoStatus) {
+                return a._ipoStatus === 'open' ? -1 : 1;
+            }
+            const dateA = a._ipoStatus === 'open'
+                ? (a._closeStr || a._listStr || '9999-12-31')
+                : (a._openStr || a._listStr || toISTDateStr(a.allotmentDate?.original || a.allotmentDate?.adjusted) || '9999-12-31');
+            const dateB = b._ipoStatus === 'open'
+                ? (b._closeStr || b._listStr || '9999-12-31')
+                : (b._openStr || b._listStr || toISTDateStr(b.allotmentDate?.original || b.allotmentDate?.adjusted) || '9999-12-31');
+            if (dateA !== dateB) return dateA.localeCompare(dateB);
+            return (a.companyName || '').localeCompare(b.companyName || '');
         });
 
         if (upcomingIPOs.length === 0) {
@@ -2207,7 +2247,8 @@ function renderPreIpoTable(investors, ipoPrice, isModal, companyWaca) {
             card.dataset.board = ipo.issueType === 'SME' ? 'sme' : 'mainboard';
 
             const toLk = (n) => (n !== null && n !== undefined && !isNaN(n)) ? (n / 100000).toFixed(2) + 'lk' : '0.00lk';
-            const price = ipo.priceBand || (ipo.issuePrice ? `₹${ipo.issuePrice}` : 'TBD');
+            const cleanPriceBand = (ipo.priceBand && !/^₹?\s*0(\s*[–\-]\s*0)?$/.test(ipo.priceBand.trim())) ? ipo.priceBand : null;
+            const price = cleanPriceBand || (ipo.issuePrice ? `₹${ipo.issuePrice}` : 'TBD');
             const exc = ipo.exchange ? ` (${ipo.exchange})` : '';
 
             const isSME = (ipo.issueType && ipo.issueType.toLowerCase().includes('sme')) || (card.dataset.board === 'sme');
@@ -2232,6 +2273,8 @@ function renderPreIpoTable(investors, ipoPrice, isModal, companyWaca) {
                 } else {
                     sharesStr = `${toLk(ipo.totalShares)} shares`;
                 }
+            } else if (ipo.issueSizeCr) {
+                sharesStr = `₹${Number(ipo.issueSizeCr).toFixed(1)} Cr`;
             } else {
                 sharesStr = 'TBD';
             }
@@ -2372,13 +2415,16 @@ function renderPreIpoTable(investors, ipoPrice, isModal, companyWaca) {
             const anchor90Text = isFixedPrice ? '<span style="color:var(--text-secondary);font-size:12px;">None (Fixed Price)</span>' : fmtDate(ipo.anchor90);
 
             const lotText = ipo.lotSize ? `${ipo.lotSize} shs` : null;
-            const listingDateText = ipo.listingDate ? formatDateSimple(ipo.listingDate) : (ipo.allotmentDate && (ipo.allotmentDate.original || ipo.allotmentDate.adjusted) ? fmtDate(ipo.allotmentDate) : null);
+            const listingDateText = ipo._listStr ? formatDateSimple(ipo._listStr) : (ipo.listingDate ? formatDateSimple(ipo.listingDate) : (ipo.allotmentDate && (ipo.allotmentDate.original || ipo.allotmentDate.adjusted) ? fmtDate(ipo.allotmentDate) : null));
+            const windowText = (ipo._openStr && ipo._closeStr)
+                ? `<div style="font-size:11.5px; color:var(--text-secondary); margin-top:2px;">📅 Bidding: <strong>${formatDateSimple(ipo._openStr)} – ${formatDateSimple(ipo._closeStr)}</strong></div>`
+                : (ipo._openStr ? `<div style="font-size:11.5px; color:var(--text-secondary); margin-top:2px;">📅 Opens: <strong>${formatDateSimple(ipo._openStr)}</strong></div>` : '');
             const hasAnchors = ipo.anchorInvestors && ipo.anchorInvestors.length > 0;
             const anchorDetailsTag = hasAnchors ? '<details open>' : '<details>';
 
             card.innerHTML = `
                 <div class="ctop">
-                    <div><div class="cname">${ipo.companyName}</div><div class="csector">${ipo.sector || 'Sector N/A'}${exc}</div></div>
+                    <div><div class="cname">${ipo.companyName}</div><div class="csector">${ipo.sector || 'Sector N/A'}${exc}</div>${windowText}</div>
                     <div class="badges">
                         ${ipo._ipoStatus === 'open' 
                             ? '<span class="badge b-open">🟢 OPEN</span>' 

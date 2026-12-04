@@ -166,11 +166,19 @@ function mergeCompanies(existing, incoming) {
             if (company.issuePrice !== undefined && company.issuePrice !== null) existing.issuePrice = company.issuePrice;
             
             // Preserve dynamically fetched deep arrays (Anchors + Pre-IPO NLP extractions)
-            if (company.anchorInvestors !== undefined) existing.anchorInvestors = company.anchorInvestors;
-            if (company.anchorShares !== undefined) existing.anchorShares = company.anchorShares;
-            if (company.totalShares !== undefined) existing.totalShares = company.totalShares;
+            if (Array.isArray(company.anchorInvestors) && (company.anchorInvestors.length > 0 || !existing.anchorInvestors)) {
+                existing.anchorInvestors = company.anchorInvestors;
+            }
+            if (company.anchorShares !== undefined && (company.anchorShares > 0 || !existing.anchorShares)) {
+                existing.anchorShares = company.anchorShares;
+            }
+            if (company.totalShares !== undefined && (company.totalShares > 0 || !existing.totalShares)) {
+                existing.totalShares = company.totalShares;
+            }
             if (company.preIpoInvestors !== undefined) existing.preIpoInvestors = company.preIpoInvestors;
             if (company.priceBand !== undefined) existing.priceBand = company.priceBand;
+            if (company.pricingType) existing.pricingType = company.pricingType;
+            if (company.issueSizeCr !== undefined && company.issueSizeCr !== null) existing.issueSizeCr = company.issueSizeCr;
             if (company.lotSize !== undefined) existing.lotSize = company.lotSize;
             if (company.openDate !== undefined) existing.openDate = company.openDate;
             if (company.closeDate !== undefined) existing.closeDate = company.closeDate;
