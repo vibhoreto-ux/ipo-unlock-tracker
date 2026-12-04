@@ -469,12 +469,15 @@ async function extractFromCapitalStructure(arg1, arg2, arg3) {
         
         const pyCmd = `${pythonBin} ${pyScript} --rhp "${url}" --company_name "${safelyEscapedName}"${smeFlag}`;
         return new Promise((resolve) => {
-            exec(pyCmd, { encoding: 'utf8', timeout: 45000 }, (err, stdout) => {
+            exec(pyCmd, { encoding: 'utf8', timeout: 120000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout) => {
                 if (err || !stdout) {
                     return resolve({ preIpoInvestors: [], waca: null, peerComparison: null });
                 }
                 try {
-                    const nlpData = JSON.parse(stdout.trim());
+                    const trimmed = stdout.trim();
+                    const jsonStart = trimmed.lastIndexOf('{"anchorInvestors"');
+                    const jsonPayload = jsonStart !== -1 ? trimmed.slice(jsonStart) : trimmed.slice(trimmed.indexOf('{'));
+                    const nlpData = JSON.parse(jsonPayload);
                     resolve({
                         preIpoInvestors: nlpData.preIpoInvestors || [],
                         waca: nlpData.waca !== undefined ? nlpData.waca : null,

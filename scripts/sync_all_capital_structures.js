@@ -227,15 +227,18 @@ async function syncAllCapitalStructures(options = {}) {
             docChanged = true;
         }
 
-        // Step 5: Extract Pre-IPO investors if missing and CS URL exists
-        if (extractPreIpo && match.capitalStructureUrl && match.capitalStructureUrl.toLowerCase().includes('capital_structure')) {
+        // Step 5: Extract Pre-IPO investors if missing and Capital Structure or RHP PDF URL exists
+        const targetPreIpoDoc = (match.capitalStructureUrl && match.capitalStructureUrl.toLowerCase().includes('capital_structure'))
+            ? match.capitalStructureUrl
+            : (match.rhpUrl && match.rhpUrl.toLowerCase().includes('.pdf') ? match.rhpUrl : null);
+        if (extractPreIpo && targetPreIpoDoc) {
             const hasPreIpo = Array.isArray(match.preIpoInvestors) && match.preIpoInvestors.length > 0;
             if (!hasPreIpo && !match.preIpoChecked) {
                 match.preIpoChecked = true;
                 docChanged = true;
-                console.log(`[Sync] Extracting pre-IPO investors for "${match.companyName}"...`);
+                console.log(`[Sync] Extracting pre-IPO investors for "${match.companyName}" from ${targetPreIpoDoc}...`);
                 try {
-                    const extRes = await extractFromCapitalStructure(match.companyName, match.capitalStructureUrl);
+                    const extRes = await extractFromCapitalStructure(match.companyName, targetPreIpoDoc);
                     if (extRes && Array.isArray(extRes.preIpoInvestors) && extRes.preIpoInvestors.length > 0) {
                         match.preIpoInvestors = extRes.preIpoInvestors;
                         if (extRes.waca) match.preIpoWaca = extRes.waca;
