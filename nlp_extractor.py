@@ -563,94 +563,243 @@ def extract_preipo_names(pdf_bytes, company_name=None):
                     return True
             return False
 
-        # --- 4. Extract Equity Share Capital History prices/dates & allotments ---
+        # --- 4. Extract Equity Share Capital History prices/dates, corporate actions & allotments ---
         history_investors = {}
         DATE_RE = re.compile(r'((?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},\s+(?:19|20)\d\d|\d{1,2}[-/]\d{1,2}[-/](?:19|20)\d\d)', re.I)
 
-        for p in history_pages[:25]:
+        equity_events = []
+        recorded_corp_actions = set()
+        curr_date = None
+        curr_price = None
+        curr_nature = None
+        curr_fv = None
+        prev_fv = None
+
+        for p in sorted(set(history_pages))[:30]:
+            p_low = page_texts[p].lower()
+            # Stop if we moved into Preference Share History or Secondary Transfers table on its own page
+            is_equity_history_page = any(k in p_low for k in [
+                'history of equity', 'equity share capital', 'date of allotment', 'name of allottees', 'names of allottees'
+            ])
+            if not is_equity_history_page:
+                continue
+
+            # Check page-level sub-division notice (e.g. "sub-divided from ₹10 per equity share to ₹1 per equity share")
+            for sm in re.finditer(r'sub[- ]?divided\s+from\s+(?:₹|rs\.?)?\s*(\d+(?:\.\d+)?)\s*(?:per\s+equity\s+share\s*)?(?:each\s*)?(?:of\s+our\s+company\s*)?to\s+(?:₹|rs\.?)?\s*(\d+(?:\.\d+)?)', p_low):
+                old_fv = float(sm.group(1))
+                new_fv = float(sm.group(2))
+                if old_fv > new_fv > 0:
+                    ca_key = f"split_{p}_{old_fv}_{new_fv}"
+                    if ca_key not in recorded_corp_actions:
+                        recorded_corp_actions.add(ca_key)
+                        equity_events.append({'type': 'split', 'factor': old_fv / new_fv})
+
             try:
                 tabs = doc[p].find_tables()
-                for t in tabs.tables:
-                    rows = t.extract()
-                    if not rows or len(rows) < 2:
-                        continue
-                    header_flat = ' '.join(str(c or '') for r in rows[:5] for c in r).lower()
-                    if not any(k in header_flat for k in ['allottee', 'transferee', 'issue price', 'transfer price', 'nature of allotment', 'reason']):
+            except Exception:
+                continue
+
+            for t in tabs.tables:
+                rows = t.extract()
+                if not rows or len(rows) < 2:
+                    continue
+                header_flat = ' '.join(str(c or '') for r in rows[:4] for c in r).lower()
+                # Skip preference share history / secondary transfer tables here
+                if 'preference share' in header_flat and 'equity share' not in header_flat:
+                    continue
+                if 'transferor' in header_flat and 'transferee' in header_flat:
+                    continue
+
+                is_allot_table = any(k in header_flat for k in [
+                    'allottee', 'issue price', 'nature of allotment', 'reason', 'date of allotment'
+                ])
+                # Also allow headerless continuation tables on equity history pages if first row has Sr. No. + Name + Shares
+                if not is_allot_table and curr_date:
+                    first_cells = [re.sub(r'\s+', ' ', str(c or '')).strip() for c in rows[0]]
+                    has_sr_row = any(
+                        re.match(r'^\d{1,3}\.?$', first_cells[ci]) and ci + 1 < len(first_cells) and is_valid_investor_name(clean_investor_label(first_cells[ci + 1]))
+                        for ci in range(len(first_cells) - 1)
+                    )
+                    if has_sr_row:
+                        is_allot_table = True
+
+                if not is_allot_table:
+                    continue
+
+                # Detect column positions in this table if header is present
+                price_col_idx = None
+                fv_col_idx = None
+                for hr in rows[:4]:
+                    for ci, hcell in enumerate(hr):
+                        hcl = re.sub(r'\s+', ' ', str(hcell or '')).strip().lower()
+                        if 'issue price' in hcl or 'price per' in hcl:
+                            price_col_idx = ci
+                        if 'face value' in hcl:
+                            fv_col_idx = ci
+
+                for row in rows:
+                    cells = [re.sub(r'\s+', ' ', str(c or '')).strip() for c in row]
+                    joined = ' '.join(cells)
+                    jlow = joined.lower()
+
+                    # Detect inline split row
+                    sm_row = re.search(r'sub[- ]?divided\s+from\s+(?:₹|rs\.?)?\s*(\d+(?:\.\d+)?).*?to\s+(?:₹|rs\.?)?\s*(\d+(?:\.\d+)?)', jlow)
+                    if sm_row:
+                        old_fv = float(sm_row.group(1))
+                        new_fv = float(sm_row.group(2))
+                        if old_fv > new_fv > 0:
+                            ca_key = f"split_row_{old_fv}_{new_fv}_{len(equity_events)}"
+                            equity_events.append({'type': 'split', 'factor': old_fv / new_fv})
+                            curr_fv = new_fv
                         continue
 
-                    # Identify column indices if present
-                    curr_date = None
-                    curr_price = None
-                    curr_nature = None
-                    for row in rows:
-                        cells = [re.sub(r'\s+', ' ', str(c or '')).strip() for c in row]
-                        joined = ' '.join(cells)
-                        dm = DATE_RE.search(joined)
-                        if dm:
-                            curr_date = dm.group(1)
-                            # Look for price & nature in the same row
-                            if 'bonus' in joined.lower():
-                                curr_nature = 'Bonus Issue'
-                                curr_price = 0.0
-                            elif 'preferential' in joined.lower():
-                                curr_nature = 'Preferential Allotment'
-                            elif 'private placement' in joined.lower():
-                                curr_nature = 'Private Placement'
-                            elif 'rights' in joined.lower():
-                                curr_nature = 'Rights Issue'
-                            elif 'transfer' in joined.lower():
-                                curr_nature = 'Secondary Transfer'
-                            elif 'pre-ipo' in joined.lower():
-                                curr_nature = 'Pre-IPO Placement'
+                    dm = DATE_RE.search(joined)
+                    if dm:
+                        curr_date = dm.group(1)
+                        curr_price = None  # Reset so previous allotment's price never leaks
+                        if 'bonus' in jlow:
+                            curr_nature = 'Bonus Issue'
+                            curr_price = 0.0
+                            # Extract bonus ratio: "2:1" or "0.64:1" or "2,825 Equity Shares for every one"
+                            bm = re.search(r'ratio\s+of\s+([\d,]+(?:\.\d+)?)\s*:\s*([\d,]+(?:\.\d+)?)', jlow)
+                            bfactor = None
+                            if bm:
+                                num_new = float(bm.group(1).replace(',', ''))
+                                num_base = float(bm.group(2).replace(',', ''))
+                                if num_base > 0 and num_new > 0:
+                                    bfactor = 1.0 + (num_new / num_base)
                             else:
-                                curr_nature = 'Pre-IPO Allotment'
+                                bm2 = re.search(r'([\d,]+(?:\.\d+)?)\s+(?:new\s+)?equity\s+shares?.*?for\s+every\s+(one|1|\d+)', jlow)
+                                if bm2:
+                                    num_new = float(bm2.group(1).replace(',', ''))
+                                    b_str = bm2.group(2)
+                                    num_base = 1.0 if b_str == 'one' else float(b_str)
+                                    if num_base > 0 and num_new > 0:
+                                        bfactor = 1.0 + (num_new / num_base)
+                            if bfactor and bfactor > 1.0:
+                                ca_key = f"bonus_{curr_date}_{round(bfactor, 4)}"
+                                if ca_key not in recorded_corp_actions:
+                                    recorded_corp_actions.add(ca_key)
+                                    equity_events.append({'type': 'bonus', 'factor': bfactor})
+                        elif 'preferential' in jlow:
+                            curr_nature = 'Preferential Allotment'
+                        elif 'private placement' in jlow:
+                            curr_nature = 'Private Placement'
+                        elif 'rights' in jlow:
+                            curr_nature = 'Rights Issue'
+                        elif 'transfer' in jlow:
+                            curr_nature = 'Secondary Transfer'
+                        elif 'pre-ipo' in jlow:
+                            curr_nature = 'Pre-IPO Placement'
+                        elif 'conversion' in jlow or 'ccps' in jlow:
+                            curr_nature = 'CCPS Conversion'
+                        elif 'memorandum of association' in jlow or 'initial subscription' in jlow or 'incorporation' in jlow:
+                            curr_nature = 'MOA Subscription'
+                        else:
+                            curr_nature = 'Pre-IPO Allotment'
 
-                            # Extract numeric issue/transfer price from cells (typically small float/int between 1 and 5000, not a year or huge share count)
-                            if curr_nature != 'Bonus Issue':
+                        # Detect face value & transition
+                        if fv_col_idx is not None and fv_col_idx < len(cells):
+                            fv_v = parse_float_val(cells[fv_col_idx])
+                            if fv_v and fv_v in (1.0, 2.0, 5.0, 10.0, 100.0):
+                                if prev_fv and fv_v < prev_fv and not any(e['type'] == 'split' for e in equity_events[-2:]):
+                                    equity_events.append({'type': 'split', 'factor': prev_fv / fv_v})
+                                prev_fv = fv_v
+                                curr_fv = fv_v
+
+                        # Extract numeric issue/transfer price
+                        if curr_nature not in ('Bonus Issue', 'CCPS Conversion'):
+                            # Prefer explicit price column if detected
+                            if price_col_idx is not None and price_col_idx < len(cells):
+                                p_cell = cells[price_col_idx]
+                                if p_cell and not any(x in p_cell.lower() for x in ('n.a', 'na', 'nil', '-')):
+                                    fv = parse_float_val(p_cell)
+                                    if fv and 1.0 <= fv <= 1000000.0:
+                                        curr_price = fv
+                            if curr_price is None:
                                 for ci, cell in enumerate(cells):
                                     if not cell or DATE_RE.search(cell):
                                         continue
-                                    # Skip likely share count (first big number > 50000 or >= 5 digits without decimal)
+                                    if fv_col_idx is not None and ci == fv_col_idx:
+                                        continue
+                                    # Skip likely share count or cumulative capital
                                     if re.match(r'^[\d,]+$', cell):
                                         iv = parse_int_val(cell)
-                                        if iv and (iv in (1, 2, 5, 10) or iv > 10000):
+                                        if iv is None or iv in (1, 2, 5, 10) or iv > 100000:
                                             continue
                                     m_p = re.match(r'^(?:₹|Rs\.?)?\s*([\d,]+\.\d{1,2})\s*$', cell)
                                     if m_p:
                                         fv = parse_float_val(m_p.group(1))
-                                        if fv and 1.0 <= fv <= 10000.0:
+                                        if fv and 1.0 <= fv <= 1000000.0:
                                             curr_price = fv
+                                            break
 
-                        # Check for inline allottee sub-rows: "... | 1. | Name | 59,327 | ..."
-                        for ci in range(len(cells) - 1):
-                            if re.match(r'^\d{1,3}\.?$', cells[ci]):
-                                cand_name = clean_investor_label(cells[ci + 1])
-                                if is_valid_investor_name(cand_name):
-                                    shares = None
-                                    for cj in range(ci + 2, min(len(cells), ci + 5)):
-                                        if re.match(r'^[\d,]+$', cells[cj]):
-                                            sv = parse_int_val(cells[cj])
-                                            if sv and sv >= 100:
+                    # Check for inline allottee sub-rows: "... | 1. | Name | 59,327 | ..."
+                    for ci in range(len(cells) - 1):
+                        if re.match(r'^\d{1,3}\.?$', cells[ci]):
+                            cand_name = clean_investor_label(cells[ci + 1])
+                            if is_valid_investor_name(cand_name):
+                                shares = None
+                                for cj in range(ci + 2, min(len(cells), ci + 5)):
+                                    raw_s = cells[cj].strip()
+                                    if re.match(r'^[\d,]+$', raw_s):
+                                        cleaned_s = re.sub(r'[^\d]', '', raw_s)
+                                        if cleaned_s:
+                                            sv = int(cleaned_s)
+                                            if sv >= 1:
                                                 shares = sv
                                                 break
-                                    nk = norm_name(cand_name)
-                                    if nk and not is_promoter_match(nk):
-                                        if curr_price is not None and curr_nature != 'Bonus Issue' and nk not in price_by_name:
-                                            price_by_name[nk] = curr_price
-                                        if curr_date and curr_nature != 'Bonus Issue' and nk not in date_by_name:
-                                            date_by_name[nk] = curr_date
-                                        if shares and curr_nature != 'Bonus Issue':
-                                            prev = history_investors.get(nk)
-                                            if not prev or shares > prev['shares']:
-                                                history_investors[nk] = {
-                                                    'name': cand_name,
-                                                    'shares': shares,
-                                                    'buyPrice': price_by_name.get(nk),
-                                                    'date': date_by_name.get(nk) or 'Pre-IPO',
-                                                    'category': curr_nature or 'Pre-IPO Allottee'
-                                                }
-            except Exception:
-                pass
+                                nk = norm_name(cand_name)
+                                if nk and not is_promoter_match(nk) and shares and curr_nature not in ('Bonus Issue', 'MOA Subscription'):
+                                    equity_events.append({
+                                        'type': 'allot',
+                                        'nk': nk,
+                                        'name': cand_name,
+                                        'shares': shares,
+                                        'price': curr_price,
+                                        'date': curr_date or 'Pre-IPO',
+                                        'nature': curr_nature or 'Pre-IPO Allottee'
+                                    })
+
+        # Walk equity_events backwards to adjust pre-bonus & pre-split shares and prices
+        certified_waca_names = set(price_by_name.keys())
+        cum_factor = 1.0
+        for ev in reversed(equity_events):
+            if ev['type'] in ('bonus', 'split'):
+                cum_factor *= ev['factor']
+            elif ev['type'] == 'allot':
+                adj_shares = int(round(ev['shares'] * cum_factor))
+                if adj_shares < 100:
+                    continue
+                adj_price = round(ev['price'] / cum_factor, 2) if ev['price'] is not None and ev['price'] > 0 else None
+                if adj_price is not None and adj_price < 0.01:
+                    adj_price = None
+                nk = ev['nk']
+                if adj_price is not None and nk not in price_by_name:
+                    price_by_name[nk] = adj_price
+                if ev['date'] and ev['date'] != 'Pre-IPO' and nk not in date_by_name:
+                    date_by_name[nk] = ev['date']
+                prev = history_investors.get(nk)
+                if not prev:
+                    history_investors[nk] = {
+                        'name': ev['name'],
+                        'shares': adj_shares,
+                        'buyPrice': price_by_name.get(nk),
+                        'date': date_by_name.get(nk) or ev['date'],
+                        'category': ev['nature']
+                    }
+                else:
+                    # Accumulate multiple acquisition tranches and compute weighted price if available
+                    old_sh = prev['shares']
+                    new_sh = old_sh + adj_shares
+                    if nk not in certified_waca_names:
+                        if prev.get('buyPrice') is not None and adj_price is not None and new_sh > 0:
+                            prev['buyPrice'] = round((prev['buyPrice'] * old_sh + adj_price * adj_shares) / new_sh, 2)
+                            price_by_name[nk] = prev['buyPrice']
+                        elif adj_price is not None and prev.get('buyPrice') is None:
+                            prev['buyPrice'] = adj_price
+                            price_by_name[nk] = adj_price
+                    prev['shares'] = new_sh
 
         # --- 5. Extract Authoritative Current Pre-Offer Shareholders (1%+, Top 10, Public) ---
         current_investors = {}
@@ -920,18 +1069,33 @@ def extract_preipo_names(pdf_bytes, company_name=None):
                         }
 
         # Merge history_investors (non-promoter pre-IPO allottees like Mukul Agrawal in Integris)
-        # that aren't already in current_investors
+        # that aren't already in current_investors (also match middle-name variants with same shares)
+        def find_existing_key(hinv):
+            hnk = norm_name(hinv['name'])
+            if hnk in merged_investors:
+                return hnk
+            parts = [p.lower() for p in hinv['name'].split() if len(p) > 1]
+            if len(parts) >= 2:
+                first, last = parts[0], parts[-1]
+                for ek, eobj in merged_investors.items():
+                    eparts = [p.lower() for p in eobj['name'].split() if len(p) > 1]
+                    if len(eparts) >= 2 and eparts[0] == first and eparts[-1] == last:
+                        if abs(eobj['shares'] - hinv['shares']) <= max(10, int(0.01 * max(eobj['shares'], 1))):
+                            return ek
+            return None
+
         merged_investors = dict(current_investors)
         for nk, hinv in history_investors.items():
             if is_promoter_match(nk) and not INSTITUTIONAL_HINT_RE.search(hinv['name']):
                 continue
-            if nk not in merged_investors:
+            ek = find_existing_key(hinv)
+            if not ek:
                 merged_investors[nk] = hinv
             else:
-                if merged_investors[nk].get('buyPrice') is None and hinv.get('buyPrice') is not None:
-                    merged_investors[nk]['buyPrice'] = hinv['buyPrice']
-                if merged_investors[nk].get('date') == 'Pre-IPO' and hinv.get('date') and hinv['date'] != 'Pre-IPO':
-                    merged_investors[nk]['date'] = hinv['date']
+                if merged_investors[ek].get('buyPrice') is None and hinv.get('buyPrice') is not None:
+                    merged_investors[ek]['buyPrice'] = hinv['buyPrice']
+                if merged_investors[ek].get('date') == 'Pre-IPO' and hinv.get('date') and hinv['date'] != 'Pre-IPO':
+                    merged_investors[ek]['date'] = hinv['date']
 
         final_list = []
         for inv in merged_investors.values():
